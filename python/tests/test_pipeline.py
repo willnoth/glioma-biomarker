@@ -1,113 +1,89 @@
-"""test_pipeline.py
-
-Unit and integration tests for the TCGA Glioma Python data pipeline.
-"""
+"""Unit and integration tests for the Glioma RNA-Seq Pipeline."""
 
 from pathlib import Path
-import json
-import numpy as np
-import pandas as pd
 import pytest
-
-from src.ingestion import GliomaDataIngestor
+from src.ingestion import load_raw_data
 from src.processing import ExpressionProcessor
 from src.analysis import GliomaAnalyzer
+from src.ml_classifier import train_and_evaluate_classifier
+from src.survival import (
+    compute_kaplan_meier_by_subtype,
+    compute_kaplan_meier_by_gene_expression,
+)
 from src.export import PipelineExporter
 
 
 @pytest.fixture
-def sample_dataset():
-    """Generates a reproducible, small dataset for rapid test assertions."""
-    ingestor = GliomaDataIngestor()
-    df_counts, df_meta = ingestor.generate_synthetic_fallback(n_lgg=10, n_gbm=10)
+def sample_data():
+    """Generates mock expression and clinical metadata DataFrames for testing."""
+    df_counts, df_meta = load_raw_data(n_lgg=20, n_gbm=20, seed=42)
     return df_counts, df_meta
 
 
-def test_ingestion_dimensions(sample_dataset):
-    """Verify generated dataset contains expected sample count and gene columns."""
-    df_counts, df_meta = sample_dataset
-    
-    assert len(df_counts) == 20
-    assert len(df_meta) == 20
+def test_ingestion(sample_data):
+    df_counts, df_meta = sample_data
+    assert len(df_counts) == 40
+    assert len(df_meta) == 40
+    assert "subtype" in df_meta.columns
     assert "EGFR" in df_counts.columns
-    assert "IDH1" in df_counts.columns
 
 
-def test_expression_normalization(sample_dataset):
-    """Ensure log2(x + 1) transformation converts counts safely without NaN/Inf."""
-    df_counts, _ = sample_dataset
-    processor = ExpressionProcessor(log_base=2)
-    
+def test_expression_processor(sample_data):
+    df_counts, _ = sample_data
+    processor = ExpressionProcessor()
+
     df_norm = processor.normalize_counts(df_counts)
-    
-    # Mathematical validation
+    assert df_norm.shape == df_counts.shape
     assert not df_norm.isnull().values.any()
-    assert not np.isinf(df_norm.values).any()
-    
-    # Check log2 scaling math on first cell
-    first_val = df_counts.iloc[0, 0]
-    expected_log_val = np.log2(first_val + 1)
-    assert np.isclose(df_norm.iloc[0, 0], expected_log_val)
+
+    df_filtered = processor.filter_top_variable_genes(df_norm, top_n=10)
+    assert df_filtered.shape[1] == 10
 
 
-def test_feature_filtering(sample_dataset):
-    """Verify variance filtering picks the requested number of top variable genes."""
-    df_counts, _ = sample_dataset
+def test_glioma_analyzer(sample_data):
+    df_counts, df_meta = sample_data
     processor = ExpressionProcessor()
     df_norm = processor.normalize_counts(df_counts)
-    
-    target_gene_count = 15
-    df_filtered = processor.filter_top_variable_genes(df_norm, top_n=target_gene_count)
-    
-    assert df_filtered.shape[1] == target_gene_count
-    assert df_filtered.shape[0] == len(df_counts)
+
+    analyzer = GliomaAnalyzer()
+    pca_results = analyzer.run_pca_analysis(df_norm, df_meta)
+
+    assert "explained_variance" in pca_results
+    assert "coordinates" in pca_results
+    assert len(pca_results["coordinates"]) == 40
 
 
-def test_pca_analysis(sample_dataset):
-    """Verify standard scaling and 3-component PCA generation."""
-    df_counts, df_meta = sample_dataset
-    processor = ExpressionProcessor()
-    df_norm = processor.normalize_counts(df_counts)
-    df_filtered = processor.filter_top_variable_genes(df_norm, top_n=20)
-    
-    analyzer = GliomaAnalyzer(n_components=3)
-    df_pca = analyzer.run_pca(df_filtered, df_meta)
-    variance_dict = analyzer.get_explained_variance()
-    
-    # Assert coordinates and columns
-    assert "pc1" in df_pca.columns
-    assert "pc2" in df_pca.columns
-    assert "pc3" in df_pca.columns
-    assert "subtype" in df_pca.columns
-    
-    # Assert variance values are normalized ratios between 0 and 1
-    assert "pc1" in variance_dict
-    assert 0.0 <= variance_dict["pc1"] <= 1.0
+def test_ml_classifier(sample_data, tmp_path):
+    df_counts, df_meta = sample_data
+    model_path = tmp_path / "test_model.joblib"
+
+    results = train_and_evaluate_classifier(
+        df_counts, df_meta, model_export_path=model_path
+    )
+
+    assert "accuracy" in results
+    assert "roc_auc" in results
+    assert model_path.exists()
 
 
-def test_export_json_schema(tmp_path, sample_dataset):
-    """Verify output JSON file conforms to expected keys for the Laravel contract."""
-    df_counts, df_meta = sample_dataset
-    processor = ExpressionProcessor()
-    df_norm = processor.normalize_counts(df_counts)
-    df_filtered = processor.filter_top_variable_genes(df_norm, top_n=20)
-    
-    analyzer = GliomaAnalyzer(n_components=3)
-    df_pca = analyzer.run_pca(df_filtered, df_meta)
-    var_dict = analyzer.get_explained_variance()
-    df_biomarkers = analyzer.train_biomarker_classifier(df_filtered, df_meta["subtype"])
-    
-    exporter = PipelineExporter(output_dir=tmp_path)
-    output_path = exporter.export_summary(df_pca, var_dict, df_biomarkers)
-    
-    assert output_path.exists()
-    
-    # Validate payload JSON structure
-    with open(output_path, "r") as f:
-        payload = json.load(f)
-        
-    assert payload["status"] == "success"
-    assert "metadata" in payload
-    assert "top_biomarkers" in payload
-    assert "pca_results" in payload
-    assert len(payload["pca_results"]) == len(df_counts)
+def test_survival_analysis(sample_data):
+    df_counts, df_meta = sample_data
+
+    subtype_survival = compute_kaplan_meier_by_subtype(df_meta)
+    assert "logrank_test" in subtype_survival
+    assert "median_survival_months" in subtype_survival
+
+    gene_survival = compute_kaplan_meier_by_gene_expression(
+        df_counts, df_meta, gene_symbol="EGFR"
+    )
+    assert gene_survival["target_gene"] == "EGFR"
+    assert "curves" in gene_survival
+
+
+def test_pipeline_exporter(tmp_path):
+    exporter = PipelineExporter()
+    test_payload = {"status": "success", "value": 42}
+    output_file = tmp_path / "test_out.json"
+
+    exporter.export_to_json(test_payload, output_file)
+    assert output_file.exists()

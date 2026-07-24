@@ -1,79 +1,91 @@
+"""Unit and integration tests for the Glioma RNA-Seq Pipeline."""
+
+from pathlib import Path
 import numpy as np
 import pandas as pd
-from scipy import stats
+import pytest
+from src.analysis import GliomaAnalyzer
+from src.export import PipelineExporter
+from src.ingestion import load_raw_data
+from src.ml_classifier import train_and_evaluate_classifier
+from src.processing import ExpressionProcessor
+from src.survival import (
+    compute_kaplan_meier_by_gene_expression,
+    compute_kaplan_meier_by_subtype,
+)
 
 
-def run_differential_expression(
-    df_norm: pd.DataFrame,
-    df_meta: pd.DataFrame,
-    lgg_label: str = "LGG",
-    gbm_label: str = "GBM",
-    fdr_threshold: float = 0.05,
-    lfc_threshold: float = 1.0,
-) -> pd.DataFrame:
-    """Computes Welch's t-test, log2 fold-change, and Benjamini-Hochberg FDR
+@pytest.fixture
+def sample_data():
+  """Generates mock expression and clinical metadata DataFrames for testing."""
+  df_counts, df_meta = load_raw_data(n_lgg=20, n_gbm=20, seed=42)
+  return df_counts, df_meta
 
-    across all genes between LGG and GBM cohorts.
-    """
-    lgg_samples = df_meta[df_meta["subtype"] == lgg_label].index
-    gbm_samples = df_meta[df_meta["subtype"] == gbm_label].index
 
-    lgg_counts = df_norm.loc[lgg_samples]
-    gbm_counts = df_norm.loc[gbm_samples]
+def test_ingestion(sample_data):
+  df_counts, df_meta = sample_data
+  assert len(df_counts) == 40
+  assert len(df_meta) == 40
+  assert "subtype" in df_meta.columns
+  assert "EGFR" in df_counts.columns
 
-    # Calculate group means (counts are already log2 transformed)
-    mean_lgg = lgg_counts.mean(axis=0)
-    mean_gbm = gbm_counts.mean(axis=0)
-    log2_fc = mean_gbm - mean_lgg
 
-    # Perform Welch's t-test across all genes
-    t_stats, p_vals = stats.ttest_ind(
-        gbm_counts, lgg_counts, axis=0, equal_var=False
-    )
+def test_expression_processor(sample_data):
+  df_counts, _ = sample_data
+  processor = ExpressionProcessor()
 
-    # Handle potential NaNs from zero-variance genes
-    p_vals = np.nan_to_num(p_vals, nan=1.0)
+  df_norm = processor.normalize_counts(df_counts)
+  assert df_norm.shape == df_counts.shape
+  assert not df_norm.isnull().values.any()
 
-    # Benjamini-Hochberg FDR correction
-    n_genes = len(p_vals)
-    sorted_indices = np.argsort(p_vals)
-    sorted_p_vals = p_vals[sorted_indices]
+  df_filtered = processor.filter_top_variable_genes(df_norm, top_n=10)
+  assert df_filtered.shape[1] == 10
 
-    adjusted_p_vals = np.zeros(n_genes)
-    cum_min = 1.0
-    for i in range(n_genes - 1, -1, -1):
-        q_val = (sorted_p_vals[i] * n_genes) / (i + 1)
-        cum_min = min(cum_min, q_val)
-        adjusted_p_vals[i] = cum_min
 
-    # Re-order FDR adjusted values back to original gene index
-    fdr_vals = np.zeros(n_genes)
-    fdr_vals[sorted_indices] = adjusted_p_vals
-    fdr_vals = np.clip(fdr_vals, 0, 1.0)
+def test_glioma_analyzer(sample_data):
+  df_counts, df_meta = sample_data
+  processor = ExpressionProcessor()
+  df_norm = processor.normalize_counts(df_counts)
 
-    # Build results dataframe
-    df_dea = pd.DataFrame(
-        {
-            "gene": df_norm.columns,
-            "mean_lgg": mean_lgg.values.round(4),
-            "mean_gbm": mean_gbm.values.round(4),
-            "log2_fold_change": log2_fc.values.round(4),
-            "p_value": p_vals,
-            "p_adjusted": fdr_vals,
-        }
-    )
+  analyzer = GliomaAnalyzer()
+  pca_results = analyzer.run_pca_analysis(df_norm, df_meta)
 
-    # Transform p_adj to -log10 for volcano plot coordinates
-    # Avoid log10(0) by clipping minimum p-value
-    p_adj_clipped = np.clip(df_dea["p_adjusted"], 1e-300, 1.0)
-    df_dea["neg_log10_padj"] = (-np.log10(p_adj_clipped)).round(4)
+  assert "explained_variance" in pca_results
+  assert "coordinates" in pca_results
+  assert len(pca_results["coordinates"]) == 40
 
-    # Tag significance status for quick downstream filtering
-    df_dea["is_upregulated_gbm"] = (df_dea["log2_fold_change"] >= lfc_threshold) & (
-        df_dea["p_adjusted"] <= fdr_threshold
-    )
-    df_dea["is_downregulated_gbm"] = (
-        df_dea["log2_fold_change"] <= -lfc_threshold
-    ) & (df_dea["p_adjusted"] <= fdr_threshold)
 
-    return df_dea
+def test_ml_classifier(sample_data, tmp_path):
+  df_counts, df_meta = sample_data
+  model_path = tmp_path / "test_model.joblib"
+
+  results = train_and_evaluate_classifier(
+      df_counts, df_meta, model_export_path=model_path
+  )
+
+  assert "accuracy" in results
+  assert "roc_auc" in results
+  assert model_path.exists()
+
+
+def test_survival_analysis(sample_data):
+  df_counts, df_meta = sample_data
+
+  subtype_survival = compute_kaplan_meier_by_subtype(df_meta)
+  assert "logrank_test" in subtype_survival
+  assert "median_survival_months" in subtype_survival
+
+  gene_survival = compute_kaplan_meier_by_gene_expression(
+      df_counts, df_meta, gene_symbol="EGFR"
+  )
+  assert gene_survival["target_gene"] == "EGFR"
+  assert "curves" in gene_survival
+
+
+def test_pipeline_exporter(tmp_path):
+  exporter = PipelineExporter()
+  test_payload = {"status": "success", "value": 42}
+  output_file = tmp_path / "test_out.json"
+
+  exporter.export_to_json(test_payload, output_file)
+  assert output_file.exists()

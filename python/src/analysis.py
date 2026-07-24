@@ -1,63 +1,36 @@
-"""Analysis.py
+"""Dimensionality reduction and feature analysis module."""
 
-Performs PCA for spatial visualization and trains classification models
-to extract biomarker feature importances.
-"""
-
-import typing
+from typing import Any, Dict
 import pandas as pd
 from sklearn.decomposition import PCA
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import StandardScaler
 
 
 class GliomaAnalyzer:
+  """Executes Principal Component Analysis on RNA-Seq expression matrices."""
 
-    def __init__(self, n_components: int = 3):
-        self.n_components = n_components
-        self.scaler = StandardScaler()
-        self.pca = PCA(n_components=n_components)
-        self.clf = RandomForestClassifier(n_estimators=100, random_state=42)
+  def run_pca_analysis(
+      self, df_filtered: pd.DataFrame, df_meta: pd.DataFrame
+  ) -> Dict[str, Any]:
+    """Fits 2D PCA and formats coordinates and variance for JSON output."""
+    pca = PCA(n_components=2)
+    components = pca.fit_transform(df_filtered)
 
-    def run_pca(
-        self, df_expression: pd.DataFrame, df_meta: pd.DataFrame
-    ) -> pd.DataFrame:
-        """Scales gene features and projects samples onto 3 principal
+    explained_var = [
+        round(float(v), 4) for v in pca.explained_variance_ratio_
+    ]
 
-        components.
-        """
-        scaled_data = self.scaler.fit_transform(df_expression)
-        pca_coords = self.pca.fit_transform(scaled_data)
+    coordinates = []
+    for idx, (x, y) in enumerate(components):
+      sample_id = df_filtered.index[idx]
+      subtype = df_meta.loc[sample_id, "subtype"]
+      coordinates.append({
+          "sample_id": str(sample_id),
+          "pc1": round(float(x), 4),
+          "pc2": round(float(y), 4),
+          "subtype": str(subtype),
+      })
 
-        df_pca = pd.DataFrame(
-            pca_coords,
-            columns=[f"pc{i+1}" for i in range(self.n_components)],
-            index=df_expression.index,
-        )
-        df_pca["subtype"] = df_meta.loc[df_pca.index, "subtype"]
-        return df_pca
-
-    def get_explained_variance(self) -> typing.Dict[str, float]:
-        """Returns the variance ratio captured by each principal component."""
-        return {
-            f"pc{i+1}": float(round(var, 4))
-            for i, var in enumerate(self.pca.explained_variance_ratio_)
-        }
-
-    def train_biomarker_classifier(
-        self, df_expression: pd.DataFrame, labels: pd.Series
-    ) -> pd.DataFrame:
-        """Trains a Random Forest classifier and returns top biomarker feature
-
-        weights.
-        """
-        self.clf.fit(df_expression, labels)
-        importances = pd.Series(
-            self.clf.feature_importances_, index=df_expression.columns
-        )
-        top_biomarkers = importances.nlargest(10).reset_index()
-        top_biomarkers.columns = ["gene", "importance_weight"]
-        top_biomarkers["importance_weight"] = top_biomarkers[
-            "importance_weight"
-        ].round(4)
-        return top_biomarkers
+    return {
+        "explained_variance": explained_var,
+        "coordinates": coordinates,
+    }
