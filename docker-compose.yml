@@ -1,0 +1,54 @@
+services:
+  python-pipeline:
+    build:
+      context: ./python
+      dockerfile: Dockerfile
+    container_name: glioma_python_pipeline
+    volumes:
+      - ./python:/app/python
+      - ./shared/output:/app/shared/output
+    environment:
+      - PYTHONUNBUFFERED=1
+    command: tail -f /dev/null
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: glioma_postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: glioma_db
+      POSTGRES_USER: glioma_user
+      POSTGRES_PASSWORD: secret_password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  web-app:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: glioma_web_app
+    volumes:
+      - ./web:/var/www/html
+      - ./shared/output:/var/www/shared/output
+      - php-tmp:/tmp
+    depends_on:
+      - python-pipeline
+      - postgres
+
+  web-server:
+    image: nginx:alpine
+    container_name: glioma_web_server
+    ports:
+      - "80:80"
+    volumes:
+      - ./web:/var/www/html
+      - ./web/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - web-app
+
+volumes:
+  shared-output:
+  php-tmp:
+  postgres-data:
