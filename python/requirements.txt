@@ -7,3 +7,4 @@ pytest-cov==5.0.0
 requests==2.32.3
 scipy==1.13.0
 lifelines==0.29.0
+flask
